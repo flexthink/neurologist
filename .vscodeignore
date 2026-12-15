@@ -10,3 +10,4 @@ scripts/**
 dist/*.png
 
 STATE.md
+.prettierrc.json
