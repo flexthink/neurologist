@@ -1,15 +1,15 @@
-import {visualizationSpecSchema,savedVisualizationSchema,visualizationExpression,pngDataUri,MAX_IMAGE_BYTES,PYTHON_VISUALIZATION_BRIDGE,JAVASCRIPT_VISUALIZATION_BRIDGE,type DebugVisualization} from './debugVisualization';
+import {visualizationSpecSchema,savedVisualizationSchema,visualizationExpression,pngDataUri,MAX_IMAGE_BYTES,PYTHON_VISUALIZATION_BRIDGE,JAVASCRIPT_VISUALIZATION_BRIDGE,type DebugVisualization,type VisualizationSpec} from './debugVisualization';
 import {listScenarios,saveScenario,uniqueScenarioName,type SavedScenario} from './debugScenarios';
 import {navigationSettingsSchema,detectLoop} from './debugNavigation';
 import * as vscode from 'vscode';
-import {realpath} from 'node:fs/promises';
+import {mkdtemp,realpath,rm,writeFile} from 'node:fs/promises';
 import * as path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {stringify} from 'yaml';
 import {parseArchitecture,validateArchitecture,safeRelativePath,type Architecture} from './model';
-import {prepareDebug,debugConversation} from './codex';
+import {prepareDebug,debugConversation,draftDebugReport} from './codex';
 import {DebugRuntime,samePath} from './debugRuntime';
-import {emptyDebugState,DEFAULT_DEBUG_INSTRUCTIONS,resolvePythonAnchor,watchSchema,type ExecutionAnchor,type ResolvedAnchor,type DebugAction,type DebugPlan} from './debugModel';
+import {canReportDebugSession,emptyDebugState,DEFAULT_DEBUG_INSTRUCTIONS,resolvePythonAnchor,watchSchema,type ExecutionAnchor,type ResolvedAnchor,type DebugAction,type DebugPlan,type DebugViewState} from './debugModel';
 import type {ModelSettings} from './modelSettings';
 import {showInCodeGroup} from './navigation';
 import {ActivityReporter} from './progress';
@@ -20,6 +20,9 @@ class UnsavedDebugSource extends Error {}
 export class DebugController implements vscode.Disposable {
   private readonly owner=randomUUID();private state=emptyDebugState();private plan?:DebugPlan;
   private entry?:vscode.Uri;private session?:vscode.DebugSession;private rootSession?:vscode.DebugSession;private ownedSessions=new Set<string>();private runtime?:DebugRuntime;
+  private scenarioRequest='';
+  private runStartedAt?:number;
+  private beforeRun?:DebugViewState['messages'][number];
   private sourceAliases=new Map<string,string>();
   private entryGroup?:vscode.TabGroup;private originalTabs=new Set<vscode.Tab>();private routedFrame='';private routing=Promise.resolve();private routeTimer:ReturnType<typeof setTimeout>|undefined;
   private anchors:ResolvedAnchor[]=[];private breakpoints:vscode.SourceBreakpoint[]=[];
@@ -125,7 +128,7 @@ export class DebugController implements vscode.Disposable {
     const architecture=parseArchitecture(this.document.getText());validateArchitecture({...architecture,execution:saved.plan.anchors});
     const edit=new vscode.WorkspaceEdit();edit.replace(this.document.uri,new vscode.Range(this.document.positionAt(0),this.document.positionAt(this.document.getText().length)),stringify({...architecture,execution:saved.plan.anchors}));
     if(!await vscode.workspace.applyEdit(edit))throw new Error('Could not restore scenario execution anchors.');
-    this.plan=saved.plan;this.entry=entry;this.runtime=undefined;Object.assign(this.state,{status:'prepared',scenarioId:saved.id,scenarioName:saved.name,entry:saved.entry,instructions:saved.instructions,navigationSettings:saved.navigationSettings,visualizations:(saved.visualizations??[]).filter(v=>architecture.nodes.some(n=>n.id===v.node)).map(v=>({...v,stale:true})),watches:saved.watches.filter(w=>architecture.nodes.some(n=>n.id===w.node)).map(w=>({...w,stale:true})),activeNodes:[],stack:[],trace:[],detectedLoop:[],navigationResult:undefined,diagnostics:[],reason:'',messages:[{role:'user',content:saved.request},{role:'assistant',content:'Loaded '+saved.name+'. Review the entry script, then choose Run debug.'}]});
+    this.plan=saved.plan;this.entry=entry;this.runtime=undefined;this.scenarioRequest=saved.request;Object.assign(this.state,{status:'prepared',scenarioId:saved.id,scenarioName:saved.name,entry:saved.entry,instructions:saved.instructions,navigationSettings:saved.navigationSettings,visualizations:(saved.visualizations??[]).filter(v=>architecture.nodes.some(n=>n.id===v.node)).map(v=>({...v,stale:true})),watches:saved.watches.filter(w=>architecture.nodes.some(n=>n.id===w.node)).map(w=>({...w,stale:true})),activeNodes:[],stack:[],trace:[],detectedLoop:[],navigationResult:undefined,diagnostics:[],reason:'',messages:[{role:'user',content:saved.request},{role:'assistant',content:'Loaded '+saved.name+'. Review the entry script, then choose Run debug.'}]});
     await this.refreshScenarios();await this.openCode(await vscode.workspace.openTextDocument(entry));this.publish();void this.panel.webview.postMessage({type:'debugOpen'});if(run)await this.launch();
     }finally{this.state.busy=false;this.publish();}
   }
@@ -139,34 +142,60 @@ export class DebugController implements vscode.Disposable {
     if(!this.state.scenarioId)return;const folder=this.folder(),saved=(await listScenarios(folder)).find(s=>s.id===this.state.scenarioId);if(!saved)return;
     saved.visualizations=(this.state.visualizations??[]).map(v=>savedVisualizationSchema.parse({id:v.id,title:v.title,node:v.node,language:v.language,function:v.function,context:v.context,condition:v.condition,anchor:v.anchor,file:v.file}));saved.instructions=this.state.instructions;saved.navigationSettings=this.state.navigationSettings;saved.watches=this.state.watches.map(({id,node,expression})=>({id,node,expression}));await saveScenario(folder,saved);
   }
-  private async persistScenario(request:string){
-    if(!this.entry||!this.plan?.entry)return;const folder=this.folder(),all=await listScenarios(folder),id=randomUUID();
-    const saved:SavedScenario={version:1,id,name:uniqueScenarioName(this.plan.name??request.slice(0,100),all.map(s=>s.name)),diagram:vscode.workspace.asRelativePath(this.document.uri,false),entry:vscode.workspace.asRelativePath(this.entry,false),instructions:this.state.instructions,request,plan:this.plan,navigationSettings:this.state.navigationSettings,watches:this.state.watches.map(({id,node,expression})=>({id,node,expression}))};
-    await saveScenario(folder,saved);this.state.scenarioId=id;this.state.scenarioName=saved.name;await this.refreshScenarios();
-  }
   private async generate(scenario:string) {
     if(this.session||this.state.status==='starting')throw new Error('Stop the current debug session before preparing another scenario.');
     const architecture=parseArchitecture(this.document.getText()),version=this.document.version;
-    const response=await prepareDebug({...this.options(this.abort!.signal),architecture,scenario,instructions:this.state.instructions,history:this.state.messages.slice(-20)});
+    const {visualizations:specs,...response}=await prepareDebug({...this.options(this.abort!.signal),architecture,scenario,instructions:this.state.instructions,history:this.state.messages.slice(-20)});
     if(!response.entry){this.state.messages.push({role:'assistant',content:response.reply});this.publish();return;}
     const candidate=validateArchitecture({...architecture,execution:response.anchors});
     for(const watch of response.watches)if(!candidate.nodes.some(n=>n.id===watch.node))throw new Error('Watch references an unknown node: '+watch.node);
     for(const anchor of response.anchors)await this.within(anchor.file);
-    this.abort!.signal.throwIfAborted();if(this.document.version!==version)throw new Error('Diagram changed during preparation. Your edits were preserved; prepare again.');
+    const ids=new Set<string>();
+    for(const spec of specs){
+      this.validateVisualization(spec,candidate,response.entry.language);
+      if(ids.has(spec.id))throw new Error('Duplicate visualization ID: '+spec.id);
+      ids.add(spec.id);
+      if(spec.anchor)await this.within(spec.anchor.file);
+      else if(!response.anchors.some(anchor=>anchor.node===spec.node))throw new Error('Visualization needs a capture anchor: '+spec.title);
+    }
+    const checkPreparation=()=>{
+      this.abort!.signal.throwIfAborted();
+      if(this.document.version!==version)throw new Error('Diagram changed during preparation. Your edits were preserved; prepare again.');
+    };
+    checkPreparation();
     // Create a unique, reviewable entry file. Never overwrite project source or launch.json.
     const folder=this.folder(),directory=vscode.Uri.joinPath(folder.uri,'.neurologist','debug');
     const root=await realpath(folder.uri.fsPath);let ancestor=directory.fsPath;
     while(true){try{const resolved=await realpath(ancestor);if(resolved!==root&&!resolved.startsWith(root+path.sep))throw new Error('Debug output directory resolves outside the workspace.');break;}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;ancestor=path.dirname(ancestor);}}
     await vscode.workspace.fs.createDirectory(directory);const actual=await realpath(directory.fsPath);
     if(!actual.startsWith(root+path.sep))throw new Error('Debug output directory resolves outside the workspace.');
+    const id=randomUUID(),all=await listScenarios(folder);
     const entry=vscode.Uri.joinPath(directory,`scenario-${randomUUID()}.${response.entry.language==='python'?'py':'js'}`);
     const edit=new vscode.WorkspaceEdit();edit.createFile(entry,{overwrite:false});edit.insert(entry,new vscode.Position(0,0),response.entry.code);
+    const visualizations=specs.map(spec=>this.stageVisualization(edit,spec,id));
+    if(visualizations.length)await this.writeVisualizationBridge(response.entry.language);
+    checkPreparation();
     edit.replace(this.document.uri,new vscode.Range(this.document.positionAt(0),this.document.positionAt(this.document.getText().length)),stringify(candidate));
     if(!await vscode.workspace.applyEdit(edit))throw new Error('Could not create the entry script and execution anchors.');
-    await (await vscode.workspace.openTextDocument(entry)).save();
-    this.entry=entry;this.plan=response;this.runtime=undefined;this.state.status='prepared';this.state.entry=vscode.workspace.asRelativePath(entry,false);this.state.watches=response.watches.map(w=>({...w,stale:true}));this.state.activeNodes=[];this.state.stack=[];this.state.diagnostics=[];
-    this.state.visualizations=[];await this.persistScenario(scenario);
-    this.state.messages.push({role:'assistant',content:response.reply+'\n\nEntry script is open for review. Choose Run debug to execute it. Execution anchors are an undoable YAML edit; save the diagram when ready.'});
+    for(const uri of [entry,...visualizations.map(v=>vscode.Uri.joinPath(folder.uri,v.file))]){
+      if(!await (await vscode.workspace.openTextDocument(uri)).save())throw new Error('Could not save '+vscode.workspace.asRelativePath(uri,false)+'.');
+    }
+    const saved:SavedScenario={
+      version:1,id,name:uniqueScenarioName(response.name,all.map(s=>s.name)),
+      diagram:vscode.workspace.asRelativePath(this.document.uri,false),entry:vscode.workspace.asRelativePath(entry,false),
+      instructions:this.state.instructions,request:scenario,plan:response,navigationSettings:this.state.navigationSettings,
+      watches:response.watches,visualizations
+    };
+    await saveScenario(folder,saved);
+    this.entry=entry;this.plan=response;this.runtime=undefined;this.scenarioRequest=scenario;
+    Object.assign(this.state,{
+      status:'prepared',entry:saved.entry,scenarioId:id,scenarioName:saved.name,
+      watches:response.watches.map(w=>({...w,stale:true})),visualizations:visualizations.map(v=>({...v,stale:true})),
+      activeNodes:[],stack:[],trace:[],detectedLoop:[],navigationResult:undefined,diagnostics:[],reason:''
+    });
+    await this.refreshScenarios();
+    const sidecarStatus=visualizations.length?'\n\nSaved sidecars: '+visualizations.map(v=>v.title).join(', ')+'. Open them from their graph cards. Images appear at matching debugger stops.':'';
+    this.state.messages.push({role:'assistant',content:response.reply+sidecarStatus+'\n\nEntry script is open for review. Choose Run debug to execute it. Execution anchors are an undoable YAML edit; save the diagram when ready.'});
     await this.openCode(await vscode.workspace.openTextDocument(entry));this.publish();
   }
   private async launch() {
@@ -187,10 +216,61 @@ export class DebugController implements vscode.Disposable {
       if(!existing)this.breakpoints.push(new vscode.SourceBreakpoint(location));
     }
     await this.openCode(doc,true);this.originalTabs=new Set(vscode.window.tabGroups.all.flatMap(group=>group.tabs));
-    vscode.debug.addBreakpoints(this.breakpoints);this.rootSession=undefined;this.ownedSessions.clear();this.state.trace=[];this.state.detectedLoop=[];this.state.navigationResult=undefined;this.state.status='starting';this.publish();
+    vscode.debug.addBreakpoints(this.breakpoints);this.rootSession=undefined;this.ownedSessions.clear();this.state.trace=[];this.state.detectedLoop=[];this.state.navigationResult=undefined;this.state.status='starting';
+    this.runStartedAt=Date.now();this.beforeRun=this.state.messages.at(-1);
+    this.publish();
     const config:vscode.DebugConfiguration={type:this.plan.entry.language==='python'?'debugpy':'pwa-node',request:'launch',name:'Neurologist: '+architecture.title,program:this.entry.fsPath,cwd:folder.uri.fsPath,args:this.plan.entry.args,stopOnEntry:true,neurologistOwner:this.owner,console:this.plan.entry.language==='python'?'integratedTerminal':'internalConsole',...(this.plan.entry.language==='python'?{justMyCode:false,subProcess:false}:{})};
     try {if(!await vscode.debug.startDebugging(folder,config,{suppressSaveBeforeStart:true}))throw new Error('Debugger did not start. Check the selected interpreter/runtime and debugger extension.');}
     catch(error){this.state.status='prepared';vscode.debug.removeBreakpoints(this.breakpoints);this.breakpoints=[];this.publish();throw error;}
+  }
+  private async report(){
+    const started=this.runStartedAt;
+    if(started===undefined||!canReportDebugSession(this.state.status))throw new Error('Run the scenario before generating a debugging report.');
+    const {signal}=this.abort!,folder=this.folder();
+    const architecture=parseArchitecture(this.document.getText());
+    const frame=this.state.stack.find(f=>f.id===this.state.frameId)??this.runtime?.lastStoppedFrame;
+    const source=frame?.source?.path;
+    const relative=source?path.relative(folder.uri.fsPath,source):'';
+    const captures=(this.state.visualizations??[]).map(v=>({...v,image:v.capturedAt&&Date.parse(v.capturedAt)>=started?v.image:undefined}));
+    const evidence={
+      diagram:{title:architecture.title,file:vscode.workspace.asRelativePath(this.document.uri,false),modules:architecture.nodes.map(({id,label})=>({id,label}))},
+      scenario:{name:this.state.scenarioName,request:this.scenarioRequest,entry:this.state.entry,preparation:this.plan?.reply},
+      status:this.state.status,startedAt:new Date(started).toISOString(),snapshotAt:new Date().toISOString(),
+      lastStop:frame&&{reason:this.state.reason,symbol:frame.name,line:frame.line,file:relative&&safeRelativePath(relative)?relative:frame.source?.name},
+      observedPath:this.state.trace.slice(-64),detectedLoop:this.state.detectedLoop,lastNavigation:this.state.navigationResult,
+      watches:this.state.watches.filter(w=>(w.observedAt??0)>=started).map(({node,expression,value,error,stale})=>({node,expression,value:error===undefined?value?.slice(0,1000):undefined,error:error?.slice(0,1000),stale})),
+      diagnostics:this.state.diagnostics.slice(-30).map(d=>d.slice(0,1000)),
+      conversation:this.state.messages.slice(this.beforeRun?this.state.messages.indexOf(this.beforeRun)+1:0).slice(-30).map(({role,content})=>({role,content:content.slice(0,2600)})),
+      visualizations:captures.map(({id,title,node,anchor,context,condition,image,capturedAt,stale,error})=>({id,title,node,anchor,context,condition,capturedAt:image?capturedAt:undefined,stale:!!image&&!!stale,error,available:!!image}))
+    };
+    const report=await draftDebugReport({...this.options(signal),evidence});
+    const seen=new Set<string>();
+    const figures=report.figures.map(({id,caption})=>{
+      const capture=captures.find(v=>v.id===id);
+      if(!capture?.image||seen.has(id))throw new Error('Report referenced an unavailable or repeated capture: '+id);
+      seen.add(id);
+      const filename='figure-'+(seen.size)+'.png';
+      const text=(value:string)=>value.replace(/\s+/g,' ').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/[\\`*_[\]~]/g,'\\$&');
+      const image=Buffer.from(capture.image.slice('data:image/png;base64,'.length),'base64');
+      pngDataUri(image);
+      const markdown=`### ${text(capture.title)}\n\n![${text(capture.title)}](./${filename})\n\n${text(caption)}\n\nCaptured ${capture.capturedAt}${capture.stale?' at an earlier stop':''}.`;
+      return {filename,image,markdown};
+    });
+    this.activity?.update('validate','Report checked','Verified the selected debugger captures.','complete');
+    signal.throwIfAborted();
+    const debugDirectory='.neurologist/debug';
+    const directory=await this.within(debugDirectory);
+    const destination=await mkdtemp(path.join(directory.fsPath,'report-'));
+    const filename=path.join(destination,'debug-report.md');
+    try{
+      const section=figures.length?'\n\n## Visualizations\n\n'+figures.map(f=>f.markdown).join('\n\n'):'';
+      for(const figure of figures)await writeFile(path.join(destination,figure.filename),figure.image,{flag:'wx'});
+      signal.throwIfAborted();
+      await writeFile(filename,report.markdown+section+'\n',{flag:'wx'});
+    }catch(error){await rm(destination,{recursive:true,force:true});throw error;}
+    const relativeReport=`${debugDirectory}/${path.basename(destination)}/debug-report.md`;
+    this.activity?.update('save','Report saved',relativeReport,'complete');
+    await this.openCode(await vscode.workspace.openTextDocument(vscode.Uri.joinPath(folder.uri,relativeReport)));
   }
   private async conversation(message:string) {
     if(!this.plan||!this.state.scenarioId)throw new Error('Prepare or load a scenario before adding a visualization.');
@@ -224,19 +304,42 @@ export class DebugController implements vscode.Disposable {
     try{await evaluate(visualizationExpression(visual,file.fsPath,output.fsPath,hit,this.state.scenarioId!));await this.within(vscode.workspace.asRelativePath(output,false));const stat=await vscode.workspace.fs.stat(output);if(stat.size>MAX_IMAGE_BYTES)throw new Error('Visualization exceeds the 4 MB image limit.');return pngDataUri(await vscode.workspace.fs.readFile(output));}
     finally{try{await vscode.workspace.fs.delete(output);}catch{}}
   }
+  private validateVisualization(spec:VisualizationSpec,architecture:Architecture,language:VisualizationSpec['language']){
+    if(spec.language!==language)throw new Error('Sidecar language must match the scenario.');
+    if(!architecture.nodes.some(n=>n.id===spec.node))throw new Error('Visualization references an unknown graph node.');
+    if(spec.anchor&&spec.anchor.node!==spec.node)throw new Error('Capture anchor must belong to the visualization node.');
+  }
+  private stageVisualization(edit:vscode.WorkspaceEdit,spec:VisualizationSpec,scenarioId:string,previous?:vscode.TextDocument){
+    const file=previous?vscode.workspace.asRelativePath(previous.uri,false):`.neurologist/debug/visual-${scenarioId}-${spec.id}-${randomUUID()}.${spec.language==='python'?'py':'cjs'}`;
+    const uri=previous?.uri??vscode.Uri.joinPath(this.folder().uri,file);
+    if(previous)edit.replace(uri,new vscode.Range(previous.positionAt(0),previous.positionAt(previous.getText().length)),spec.code);
+    else{edit.createFile(uri,{overwrite:false});edit.insert(uri,new vscode.Position(0,0),spec.code);}
+    const {code,...definition}=spec;
+    return savedVisualizationSchema.parse({...definition,file});
+  }
+  private async writeVisualizationBridge(language:VisualizationSpec['language']){
+    const file='.neurologist/debug/neurologist_visualization_bridge.'+(language==='python'?'py':'cjs');
+    try{await this.within(file);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+    const source=language==='python'?PYTHON_VISUALIZATION_BRIDGE:JAVASCRIPT_VISUALIZATION_BRIDGE;
+    await vscode.workspace.fs.writeFile(vscode.Uri.joinPath(this.folder().uri,file),Buffer.from(source));
+  }
   private async installVisualization(expression:string){
     const spec=visualizationSpecSchema.parse(JSON.parse(expression));if(!this.state.scenarioId||!this.plan?.entry)throw new Error('Prepare a scenario first.');
-    if(spec.language!==this.plan.entry.language)throw new Error('Sidecar language must match the scenario.');
-    const architecture=parseArchitecture(this.document.getText());if(!architecture.nodes.some(n=>n.id===spec.node))throw new Error('Visualization references an unknown graph node.');if(spec.anchor&&spec.anchor.node!==spec.node)throw new Error('Capture anchor must belong to the visualization node.');
+    this.validateVisualization(spec,parseArchitecture(this.document.getText()),this.plan.entry.language);
     const previous=this.state.visualizations?.find(v=>v.id===spec.id);if(!previous&&(this.state.visualizations?.length??0)>=20)throw new Error('At most 20 visualizations per scenario.');
     const resolved=spec.anchor&&this.session?await this.resolve(spec.anchor):undefined;if(spec.anchor&&this.session&&!resolved)throw new Error('Could not resolve the visualization capture anchor.');
-    const folder=this.folder(),file=previous?.file??`.neurologist/debug/visual-${this.state.scenarioId}-${spec.id}-${randomUUID()}.${spec.language==='python'?'py':'cjs'}`,uri=vscode.Uri.joinPath(folder.uri,file);
-    // The scenario directory and any preexisting target must resolve within the workspace.
-    await this.within('.neurologist/debug');try{await this.within(file);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
-    const open=vscode.workspace.textDocuments.find(d=>this.sameSource(d.uri.fsPath,uri.fsPath));if(open?.isDirty)throw new Error('Save your sidecar edits before asking to revise it.');
-    const edit=new vscode.WorkspaceEdit();if(previous){const doc=await vscode.workspace.openTextDocument(uri);edit.replace(uri,new vscode.Range(doc.positionAt(0),doc.positionAt(doc.getText().length)),spec.code);}else{edit.createFile(uri,{overwrite:false});edit.insert(uri,new vscode.Position(0,0),spec.code);}if(!await vscode.workspace.applyEdit(edit))throw new Error('Could not write the visualization sidecar.');await(await vscode.workspace.openTextDocument(uri)).save();
-    const bridgeName=spec.language==='python'?'neurologist_visualization_bridge.py':'neurologist_visualization_bridge.cjs',bridge=vscode.Uri.joinPath(folder.uri,'.neurologist/debug',bridgeName);try{await this.within('.neurologist/debug/'+bridgeName);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}await vscode.workspace.fs.writeFile(bridge,Buffer.from(spec.language==='python'?PYTHON_VISUALIZATION_BRIDGE:JAVASCRIPT_VISUALIZATION_BRIDGE));
-    const {code,...definition}=spec;const visual:DebugVisualization={...definition,file,stale:true};this.state.visualizations=[...(this.state.visualizations??[]).filter(v=>v.id!==spec.id),visual];if(resolved){this.anchors.push(resolved);const location=new vscode.Location(vscode.Uri.file(resolved.path),new vscode.Position(resolved.line-1,0));if(!vscode.debug.breakpoints.some(bp=>bp instanceof vscode.SourceBreakpoint&&bp.enabled&&this.sameSource(bp.location.uri.fsPath,resolved.path)&&bp.location.range.start.line===resolved.line-1)){const bp=new vscode.SourceBreakpoint(location);this.breakpoints.push(bp);vscode.debug.addBreakpoints([bp]);}}this.pruneCaptureAnchors();await this.updateSavedScenario();await this.openCode(await vscode.workspace.openTextDocument(uri),true);this.publish();await this.runtime?.refreshVisualizations(undefined,spec.id);
+    const folder=this.folder();
+    await this.within('.neurologist/debug');
+    if(previous)await this.within(previous.file);
+    const previousDocument=previous?await vscode.workspace.openTextDocument(vscode.Uri.joinPath(folder.uri,previous.file)):undefined;
+    const open=previousDocument&&vscode.workspace.textDocuments.find(d=>this.sameSource(d.uri.fsPath,previousDocument.uri.fsPath)&&d.isDirty);
+    if(open)throw new Error('Save your sidecar edits before asking to revise it.');
+    const edit=new vscode.WorkspaceEdit(),definition=this.stageVisualization(edit,spec,this.state.scenarioId,previousDocument);
+    await this.writeVisualizationBridge(spec.language);
+    if(!await vscode.workspace.applyEdit(edit))throw new Error('Could not write the visualization sidecar.');
+    const {file}=definition,doc=await vscode.workspace.openTextDocument(vscode.Uri.joinPath(folder.uri,file));
+    if(!await doc.save())throw new Error('Could not save the visualization sidecar.');
+    const visual:DebugVisualization={...definition,stale:true};this.state.visualizations=[...(this.state.visualizations??[]).filter(v=>v.id!==spec.id),visual];if(resolved){this.anchors.push(resolved);const location=new vscode.Location(vscode.Uri.file(resolved.path),new vscode.Position(resolved.line-1,0));if(!vscode.debug.breakpoints.some(bp=>bp instanceof vscode.SourceBreakpoint&&bp.enabled&&this.sameSource(bp.location.uri.fsPath,resolved.path)&&bp.location.range.start.line===resolved.line-1)){const bp=new vscode.SourceBreakpoint(location);this.breakpoints.push(bp);vscode.debug.addBreakpoints([bp]);}}this.pruneCaptureAnchors();await this.updateSavedScenario();await this.openCode(doc,true);this.publish();await this.runtime?.refreshVisualizations(undefined,spec.id);
     return {id:spec.id,title:spec.title,file,imageReady:!!visual.image,error:visual.error??null,status:visual.image?'captured':'Waiting for a matching stopped frame and available context'};
   }
   private checkAction(action:DebugAction,architecture:Architecture) {
@@ -257,10 +360,12 @@ export class DebugController implements vscode.Disposable {
       if(message.type==='debugStop'){this.abort?.abort();if(this.session)await vscode.debug.stopDebugging(this.rootSession??this.session);return;}
       if(this.state.busy)throw new Error('Wait for the current debugger operation, or cancel it.');
       this.folder();if(message.navigationSettings!==undefined)this.state.navigationSettings=navigationSettingsSchema.parse(message.navigationSettings);if(message.type==='debugPrepare'&&message.instructions!==undefined)await this.setInstructions(message.instructions);this.state.busy=true;this.abort=new AbortController();this.publish();
-      if(['debugPrepare','debugChat'].includes(message.type)){void this.panel.webview.postMessage({type:'activityReset',title:message.type==='debugPrepare'?'Preparing a live exploration':'Following the live computation'});this.activity=new ActivityReporter(activity=>{void this.panel.webview.postMessage({type:'activity',activity});});}
+      const title=message.type==='debugPrepare'?'Preparing a live exploration':message.type==='debugChat'?'Following the live computation':message.type==='debugReport'?'Writing a debugging report':undefined;
+      if(title){void this.panel.webview.postMessage({type:'activityReset',title});this.activity=new ActivityReporter(activity=>{void this.panel.webview.postMessage({type:'activity',activity});});}
       try {
         if(message.type==='debugPrepare'){if(typeof message.message!=='string'||!message.message.trim()||message.message.length>12000)throw new Error('Describe the scenario in 1–12,000 characters.');this.state.messages.push({role:'user',content:message.message});await this.generate(message.message);}
         if(message.type==='debugRun')await this.launch();
+        if(message.type==='debugReport')await this.report();
         if(message.type==='debugChat'){if(typeof message.message!=='string'||!message.message.trim()||message.message.length>12000)throw new Error('Send a question in 1–12,000 characters.');await this.conversation(message.message);}
         if(message.type==='debugCommand'){if(!this.runtime)throw new Error('No active debugger.');const action={command:message.command,expression:'',node:'',frame:0,reference:0};const {debugActionSchema}=await import('./debugModel');const parsed=debugActionSchema.parse(action);this.checkAction(parsed,parseArchitecture(this.document.getText()));await this.runtime.action(parsed,this.abort!.signal);}
         if(message.type==='debugFrame'){if(!this.runtime)throw new Error('No active debugger.');await this.runtime.selectFrame(Number(message.frame));}

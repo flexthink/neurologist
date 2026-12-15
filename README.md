@@ -160,7 +160,9 @@ Expand **Debug → Instructions** to customize the policy, for example “Use my
 
 Breakpoint source files open in the **same editor group as the generated entry script**. Neurologist stays visible in its own group while stepping, including when VS Code initially reveals a stopped source in the graph group. Newly opened misplaced debugger tabs are relocated; pre-existing user tabs are preserved.
 
-Click **Debug** in a diagram and describe the computation and configuration you want to debug, plus any real inputs or checkpoints you explicitly want to use. **Prepare scenario** asks Codex to inspect the code and create a small entry script plus execution anchors. It opens a unique `.neurologist/debug/scenario-…` script for review and adds `execution` metadata to the `.neuro` document as an undoable edit. Review/edit the script, then click **Run debug**. Save the diagram to retain its anchors. Preparation does not run project code; Run does.
+Click **Debug** in a diagram and describe the computation and configuration you want to debug, plus any real inputs or checkpoints you explicitly want to use. **Prepare scenario** asks Codex to inspect the code and create a small entry script plus execution anchors. It opens a unique `.neurologist/debug/scenario-…` script for review and adds `execution` metadata to the `.neuro` document as an undoable edit. Review/edit the script, then click **Run debug**. Save the diagram to retain its anchors.
+
+You can request sidecar visualizations in the initial scenario description, for example “Run one inference pass and plot the encoder activations.” **Prepare scenario** saves the sidecars with the scenario and adds their cards to the graph. Use **Sidecar** on a card to review its code. **Run debug** executes the scenario, and the cards render from live values when the debugger reaches the matching capture points.
 
 Python scenarios use the **Python Debugger** extension (`ms-python.debugpy`) and the interpreter selected in VS Code. JavaScript scenarios use VS Code's Node debugger. Neurologist does not write `launch.json` or hard-code a Python environment. Old diagrams without execution metadata still work; preparing a scenario discovers it. New analyses collect execution anchors where supported by code.
 
@@ -246,12 +248,14 @@ Scenario metadata is stored in `.neurologist/debug/<id>.scenario.json` alongside
 
 The debugger toolbar sits above the chart, grouping session actions, code stepping, and graph navigation. Icons have tooltips and accessible labels; arrow keys move between enabled actions. The toolbar remains available during an active session when the Debug pane is closed, including cancellation. Narrow views scroll the toolbar horizontally.
 
+Click **Report** in the debugger toolbar during or after a run. Codex summarizes the session's main findings from debugger chat, watches, observed stops, and diagnostics. Neurologist opens the resulting Markdown file and saves selected sidecar captures beside it as PNGs in a new `.neurologist/debug/report-…/` folder. Keep the Markdown and PNG files together when sharing the report.
+
 
 You can request live visualizations in the **debugging chat**, for example:
 
 > Visualize the attention matrix for the 4th Transformer layer.
 
-Prepare or load a scenario first, then use **Visualize a tensor…** or describe the plot directly. Codex writes a scenario-owned Python or JavaScript sidecar with a named image function, context bindings and an optional capture condition/breakpoint. The function runs inside the debuggee with real objects from the stopped frame, including temporary tensors and a real layer index when available. Capture breakpoints use file/symbol/statement anchors, resolve again on each run, and stop before the selected statement; the assistant must choose a point after the required tensor is computed. When fused attention does not expose weights, the assistant should explain that and prepare an appropriate computation path rather than inventing weights.
+Describe the plot when preparing a scenario, or use **Visualize a tensor…** or debugger chat from a prepared or loaded scenario. Codex writes a scenario-owned Python or JavaScript sidecar with a named image function, context bindings and an optional capture condition/breakpoint. The function runs inside the debuggee with real objects from the stopped frame, including temporary tensors and a real layer index when available. Capture breakpoints use file/symbol/statement anchors, resolve again on each run, and stop before the selected statement; the assistant must choose a point after the required tensor is computed. When fused attention does not expose weights, the assistant should explain that and prepare an appropriate computation path rather than inventing weights.
 
 Each visualization appears as a titled, draggable React Flow card connected to its module. New cards are brought into view. Cards update at matching stops and offer **Refresh**, **Sidecar** (open the editable function), and Remove. Ask follow-ups such as “show head 2 only” or “use a logarithmic color scale” to revise the same sidecar. Unavailable values and rendering failures appear on the card; captures from an earlier stop are marked stale.
 

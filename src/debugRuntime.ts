@@ -5,6 +5,7 @@ export interface DebugPort {customRequest(command:string,args?:unknown):Thenable
 const clipped=(value:unknown)=>String(value??'').slice(0,6000);
 /** DAP operations for one owned debug session, independent of VS Code/editor state. */
 export class DebugRuntime {
+  lastStoppedFrame?:DebugFrame;
   private stopSequence=0;private graphStop?:GraphStop;private stopListeners=new Set<(stop:GraphStop)=>void>();private navigationAbort?:AbortController;
   private watchId=0;private visualizationHits=new Map<string,number>();
   private epoch=0;private thread?:number;private waiters=new Set<()=>void>();
@@ -13,14 +14,14 @@ export class DebugRuntime {
   continued() {this.epoch++;this.state.status='running';this.state.activeNodes=[];this.state.stack=[];this.state.frameId=undefined;for(const w of this.state.watches)w.stale=true;for(const v of this.state.visualizations??[])v.stale=true;this.emit();}
   terminated(){this.epoch++;this.state.status='terminated';this.state.activeNodes=[];this.state.stack=[];this.state.frameId=undefined;for(const w of this.state.watches)w.stale=true;for(const v of this.state.visualizations??[])v.stale=true;this.graphStop={sequence:++this.stopSequence,nodes:[],reason:'terminated',skippable:false};for(const listener of this.stopListeners)listener(this.graphStop);for(const wake of this.waiters)wake();this.emit();}
   async stopped(threadId?:number,reason='breakpoint',canSkip:(frame?:DebugFrame)=>boolean=()=>false) {
-    const epoch=++this.epoch;this.state.status='stopped';this.state.reason=reason;this.state.activeNodes=[];this.state.stack=[];this.state.frameId=undefined;this.emit();
+    const epoch=++this.epoch;this.lastStoppedFrame=undefined;this.state.status='stopped';this.state.reason=reason;this.state.activeNodes=[];this.state.stack=[];this.state.frameId=undefined;this.emit();
     try {
       if (threadId===undefined) threadId=(await this.port.customRequest('threads'))?.threads?.[0]?.id;
       if (threadId===undefined) throw new Error('Debugger did not report a stopped thread.');
       const response=await this.port.customRequest('stackTrace',{threadId,startFrame:0,levels:25});if(epoch!==this.epoch)return;
       this.thread=threadId;this.state.stack=(response.stackFrames??[]).map((f:any)=>({id:f.id,name:clipped(f.name),line:f.line,source:f.source}));
       this.state.frameId=this.state.stack[0]?.id;
-      const frame=this.state.stack[0];
+      const frame=this.state.stack[0];this.lastStoppedFrame=frame;
       this.state.activeNodes=this.nodesForFrame(frame);
       await this.refreshVisualizations(epoch);if(epoch!==this.epoch)return;
       this.recordStop(reason,canSkip(frame));this.emit();
@@ -79,6 +80,7 @@ export class DebugRuntime {
       if(!this.state.activeNodes.includes(watch.node)){watch.stale=true;continue;}
       try {const result=await this.port.customRequest('evaluate',{expression:watch.expression,frameId:this.state.frameId,context:'watch'});if(epoch!==this.epoch)return;watch.value=clipped(result.result);watch.error=undefined;watch.stale=false;}
       catch(error){if(epoch!==this.epoch)return;watch.error=clipped(error instanceof Error?error.message:error);watch.stale=false;}
+      watch.observedAt=Date.now();
     }
   }
   async refreshVisualizations(epoch=this.epoch,only?:string){

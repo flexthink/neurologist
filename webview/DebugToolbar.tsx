@@ -1,10 +1,11 @@
 import React from 'react';
-import type {DebugViewState} from '../src/debugModel';
+import {canReportDebugSession,type DebugViewState} from '../src/debugModel';
 
-type IconName='run'|'entry'|'stop'|'continue'|'next'|'stepIn'|'stepOut'|'pause'|'leap'|'escapeLoop'|'cancel';
+type IconName='run'|'entry'|'report'|'stop'|'continue'|'next'|'stepIn'|'stepOut'|'pause'|'leap'|'escapeLoop'|'cancel';
 const paths:Record<IconName,React.ReactNode>={
   run:<path d="m6 3 11 9-11 9Z"/>,
   entry:<><path d="M13 3H5v18h14V9l-6-6Z M13 3v6h6"/><path d="m9 12-3 3 3 3m6-6 3 3-3 3"/></>,
+  report:<path d="M13 3H5v18h14V9l-6-6Z M13 3v6h6M8 13h8m-8 4h6"/>,
   stop:<rect x="5" y="5" width="14" height="14" rx="1"/>,
   continue:<><path d="M4 4v16m5-16 11 8-11 8Z"/></>,
   next:<><path d="M4 11a8 8 0 0 1 16 0m-4-3 4 3 3-4"/><circle cx="12" cy="18" r="1.5"/></>,
@@ -29,6 +30,7 @@ export function DebugToolbar({state,post}:{state:DebugViewState;post:(message:un
       {action('run','Run debug',state.busy||!state.entry||active,()=>post({type:'debugRun'}),'Run the prepared scenario',true)}
       {action('entry','Entry script ↗',!state.entry,()=>post({type:'debugEntry'}),'Open the scenario entry script')}
       {action('stop','Stop',!active,()=>post({type:'debugStop'}),'Stop the debug session')}
+      {action('report','Report',state.busy||!canReportDebugSession(state.status),()=>post({type:'debugReport'}),'Generate a Markdown report from the current debugging session',true)}
     </div>
     <div className="debugToolGroup" role="group" aria-label="Step through code">
       {(['continue','next','stepIn','stepOut','pause'] as const).map((command,index)=>action(command,['Continue','Step over','Step into','Step out','Pause'][index],state.busy||(command==='pause'?state.status!=='running':state.status!=='stopped'),()=>post({type:'debugCommand',command})))}

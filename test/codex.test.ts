@@ -169,16 +169,21 @@ test('debug scenario preparation and interactive action responses use strict sch
   const {prepareDebug,debugConversation}=await import('../src/codex');
   const {parseArchitecture}=await import('../src/model');const {readFile}=await import('node:fs/promises');
   const architecture=parseArchitecture(await readFile('examples/tiny-encoder.neuro','utf8'));
-  const plan={reply:'Prepared.',entry:{language:'python',code:'print("scenario")\n',args:[]},anchors:[{node:'projection',file:'examples/tiny_encoder.py',symbol:'Encoder.forward',kind:'forward',statement:''}],watches:[{id:'shape',node:'projection',expression:'x.shape'}]};
+  const plan={name:'Inference with a shape plot',reply:'Prepared.',entry:{language:'python',code:'print("scenario")\n',args:[]},anchors:[{node:'projection',file:'examples/tiny_encoder.py',symbol:'Encoder.forward',kind:'forward',statement:''}],watches:[{id:'shape',node:'projection',expression:'x.shape'}],visualizations:[{
+    id:'shape-plot',title:'Input shape',node:'projection',language:'python',
+    code:'def render(context, output_path): ...\n',function:'render',
+    context:[{name:'shape',expression:'x.shape'}],condition:'',anchor:null
+  }]};
   await mockCli(`const fs=require('node:fs'),args=process.argv.slice(2),schema=JSON.parse(fs.readFileSync(args[args.indexOf('--output-schema')+1],'utf8'));
     function check(s){if(!s||typeof s!=='object')return;if('oneOf'in s||'exclusiveMinimum'in s)process.exit(12);if(s.type==='object'&&Object.keys(s.properties||{}).some(k=>!s.required.includes(k)))process.exit(13);for(const v of Object.values(s))if(Array.isArray(v))v.forEach(check);else check(v);}check(schema);
     let prompt='';process.stdin.on('data',c=>prompt+=c);process.stdin.on('end',()=>{
       if(!prompt.includes('Do not modify')&&!prompt.includes('do not modify'))process.exit(14);
+      if(schema.properties.entry&&(!schema.properties.visualizations||!prompt.includes('prepare the sidecar code and capture definitions now')))process.exit(15);
       const result=schema.properties.entry?${JSON.stringify(plan)}:{reply:'Inspecting the input shape.',action:{command:'watch',expression:'x.shape',node:'projection',reference:0,frame:0}};
       fs.writeFileSync(args[args.indexOf('--output-last-message')+1],JSON.stringify(result));
     });`,async executable=>{
       const options={...defaults,executable,signal:new AbortController().signal,architecture};
-      assert.deepEqual(await prepareDebug({...options,scenario:'One inference pass'}),plan);
+      assert.deepEqual(await prepareDebug({...options,scenario:'Run one inference pass and plot the input shape'}),plan);
       const response=await debugConversation({...options,message:'Watch the input shape',context:{status:'stopped',frameId:1},history:[],tools:[]});
       assert.equal(response.action?.command,'watch');assert.equal(response.action?.node,'projection');
     });
@@ -191,7 +196,7 @@ test('debug preparation defaults to mocking and accepts a replacement instructio
     if(!prompt.includes('Synthetic data, random weights and peripheral mocks are allowed'))process.exit(16);
     if(prompt.includes('custom-policy-scenario')){if(!prompt.includes('Use the real checkpoint but mock the dataset loader.')||prompt.includes('Mock or synthesize everything that can reasonably'))process.exit(17);}
     else if(!prompt.includes('Mock or synthesize everything that can reasonably')||!prompt.includes('untrained model weights'))process.exit(18);
-    fs.writeFileSync(args[args.indexOf('--output-last-message')+1],JSON.stringify({reply:'Ready to clarify only essential details.',entry:null,anchors:[],watches:[]}));
+    fs.writeFileSync(args[args.indexOf('--output-last-message')+1],JSON.stringify({name:'Debug scenario',reply:'Ready to clarify only essential details.',entry:null,anchors:[],watches:[],visualizations:[]}));
   });`,async executable=>{
     const options={...defaults,instructions:undefined,architecture,executable,signal:new AbortController().signal};
     await prepareDebug({...options,scenario:'Default policy scenario'});

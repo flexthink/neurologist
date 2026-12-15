@@ -51,11 +51,15 @@ try {
   assert.ok(await page.evaluate(()=>(window as any).messages.some((m:any)=>m.type==='debugRenameScenario')));
   await page.getByRole('button',{name:'Run debug',exact:true}).click();
   assert.ok(await page.evaluate(()=>(window as any).messages.some((m:any)=>m.type==='debugRun')));
+  const reportButton=page.getByRole('button',{name:'Report',exact:true});
+  assert.equal(await reportButton.isDisabled(),true,'Report requires a debugging run');
   const stopped={...debugState,status:'stopped',reason:'breakpoint',activeNodes:['projection'],frameId:10,stack:[{id:10,name:'Encoder.forward',line:7,source:{name:'tiny_encoder.py'}}],watches:[{id:'shape',node:'projection',expression:'x.shape',value:'[2, 128]',stale:false}]};
   await page.evaluate(state=>window.postMessage({type:'debugState',state},'*'),stopped);
   await page.locator('.react-flow__node.debugStopped[data-id="projection"]').waitFor();
   const debugToolbar=page.getByRole('toolbar',{name:'Debugger controls',exact:true});
-  assert.equal(await debugToolbar.locator('button svg').count(),10);
+  assert.equal(await debugToolbar.locator('button svg').count(),11);
+  await reportButton.click();
+  assert.ok(await page.evaluate(()=>(window as any).messages.some((m:any)=>m.type==='debugReport')));
   assert.equal(await page.locator('.debuggerPane .debugControls').count(),0);
   const toolbarBounds=await debugToolbar.boundingBox(),chartBounds=await page.locator('.canvas').boundingBox();
   assert.ok(toolbarBounds&&chartBounds&&toolbarBounds.y+toolbarBounds.height<=chartBounds.y+1,'Debugger toolbar belongs above the chart');
@@ -203,7 +207,9 @@ try {
     {name:'Independent demo',steps:[{operations:[{type:'dim',nodes:[architecture.nodes[0].id]}]}]}]};
   await page.evaluate(architecture=>window.postMessage({type:'architecture',architecture},'*'),demoArchitecture);
   await page.getByRole('button',{name:'▶ Demo',exact:true}).waitFor();
-  const beforeDemo=await page.locator('.react-flow__node').evaluateAll(nodes=>nodes.map(node=>({id:node.getAttribute('data-id'),style:node.getAttribute('style')})));
+  const visibleGraphNodes=page.locator('.react-flow__node:visible');
+  await visibleGraphNodes.nth(architecture.nodes.length-1).waitFor();
+  const beforeDemo=await visibleGraphNodes.evaluateAll(nodes=>nodes.map(node=>({id:node.getAttribute('data-id'),style:node.getAttribute('style')})));
   const messageCount=await page.evaluate(()=>(window as any).messages.length);
   await page.getByRole('button',{name:'▶ Demo',exact:true}).click();
   await page.getByText('Temporary explanation',{exact:true}).waitFor();
@@ -231,7 +237,8 @@ try {
   await page.getByRole('button',{name:'Play',exact:true}).waitFor();
   assert.equal(await page.getByLabel('Choose step',{exact:true}).inputValue(),'2');
   await page.getByRole('button',{name:'Exit demo',exact:true}).click();
-  assert.deepEqual(await page.locator('.react-flow__node').evaluateAll(nodes=>nodes.map(node=>({id:node.getAttribute('data-id'),style:node.getAttribute('style')}))),beforeDemo);
+  await visibleGraphNodes.nth(architecture.nodes.length-1).waitFor();
+  assert.deepEqual(await visibleGraphNodes.evaluateAll(nodes=>nodes.map(node=>({id:node.getAttribute('data-id'),style:node.getAttribute('style')}))),beforeDemo);
   assert.deepEqual(await page.evaluate(count=>(window as any).messages.slice(count),messageCount),[],'Demo navigation must never send editor/save operations');
   await page.evaluate(architecture=>window.postMessage({type:'architecture',architecture},'*'),architecture);
   await page.waitForTimeout(350);
@@ -386,7 +393,7 @@ target.messages.push(message);if(message.type==='ready')setTimeout(()=>window.po
   await presentation.setViewportSize({width:600,height:900});
   assert.equal(await presentation.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth),false);
   assert.deepEqual(errors,[]);
-  console.log('UI SMOKE PASSED: graph, source link messages, instructions, regeneration, search, responsive layout, invalid YAML state, expandable activity, cancellation, Explain/Revise/Regenerate chat, preserved Analyze instructions, no diagram header form, safe Markdown, collapsible description, sidebar instructions and workspace selection, Present! draft preview, refinements, PNG copy, SVG/PNG export, horizontal/vertical figure scrolling, zoom controls and modifier-wheel zoom, reference-style repeat frames and detailed SVG image copying, mouse-drag panning on both axes and release outside the viewport, collapsed caption disclosure, model/effort selectors on every surface, effort compatibility resets, and Demo Mode navigation, transient effects, independent demos, playback, source-view restoration, debugger scenario/chat controls, stopped-module highlights, scoped inline watches, Leap/Escape controls, navigation limits, interruption controls, scenario visualization cards, image/error states, sidecar source/refresh/removal actions.');
+  console.log('UI SMOKE PASSED: graph, source link messages, instructions, regeneration, search, responsive layout, invalid YAML state, expandable activity, cancellation, Explain/Revise/Regenerate chat, preserved Analyze instructions, no diagram header form, safe Markdown, collapsible description, sidebar instructions and workspace selection, Present! draft preview, refinements, PNG copy, SVG/PNG export, horizontal/vertical figure scrolling, zoom controls and modifier-wheel zoom, reference-style repeat frames and detailed SVG image copying, mouse-drag panning on both axes and release outside the viewport, collapsed caption disclosure, model/effort selectors on every surface, effort compatibility resets, and Demo Mode navigation, transient effects, independent demos, playback, source-view restoration, debugger scenario/chat controls, Report action, stopped-module highlights, scoped inline watches, Leap/Escape controls, navigation limits, interruption controls, scenario visualization cards, image/error states, sidecar source/refresh/removal actions.');
 } finally {await browser.close(); server.close();}
 
 }
